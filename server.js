@@ -1,28 +1,54 @@
 const http = require('http');
 const https = require('https');
 
-// ⚠️ VAIHDA TÄHÄN OMA STRIPE-AVAIN
-const STRIPE_SECRET_KEY = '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';
+const PAYPAL_CLIENT_ID = 'ARel2Q2AmEYryHCdknItnu-4f-0ZEf3C-pPvrDNj23Om52axBe739tNKzXpTaCgwjsTO6KFBIiu1WWuU';
+const PAYPAL_SECRET    = 'ECkJPe41BSlqTY1I6dWkv9QaJX82tEdQrxV-9YVPgm2J7iDyMPGDm1PM0NCLUOUD_SFTEYj_Ghp9kR4D';
+const PAYPAL_BASE      = 'api-m.paypal.com'; // live — sandbox olisi api-m.sandbox.paypal.com
 
 const PORT = 3001;
-const ALLOWED_ORIGIN = '*'; // Tuotannossa: vaihda omaan domainiin
 
 function cors(res) {
-  res.setHeader('Access-Control-Allow-Origin', ALLOWED_ORIGIN);
+  res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'POST, GET, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
 }
 
-function stripeRequest(method, path, data) {
+function paypalReq(method, path, data, token) {
   return new Promise((resolve, reject) => {
-    const postData = data ? new URLSearchParams(data).toString() : '';
+    const postData = data ? JSON.stringify(data) : '';
+    const headers = {
+      'Content-Type': data ? 'application/json' : 'application/x-www-form-urlencoded',
+      'Content-Length': Buffer.byteLength(postData || ''),
+    };
+    if (token) {
+      headers['Authorization'] = 'Bearer ' + token;
+    } else {
+      headers['Authorization'] = 'Basic ' + Buffer.from(`${PAYPAL_CLIENT_ID}:${PAYPAL_SECRET}`).toString('base64');
+    }
+    const options = { hostname: PAYPAL_BASE, port: 443, path, method, headers };
+    const req = https.request(options, res => {
+      let body = '';
+      res.on('data', c => body += c);
+      res.on('end', () => {
+        try { resolve({ status: res.statusCode, body: JSON.parse(body) }); }
+        catch { resolve({ status: res.statusCode, body }); }
+      });
+    });
+    req.on('error', reject);
+    if (postData) req.write(postData);
+    req.end();
+  });
+}
+
+async function getAccessToken() {
+  const result = await paypalReq('POST', '/v1/oauth2/token', null, null);
+  // data on form-encoded erikoistapaus
+  return new Promise((resolve, reject) => {
+    const postData = 'grant_type=client_credentials';
     const options = {
-      hostname: 'api.stripe.com',
-      port: 443,
-      path: '/v1/' + path,
-      method,
+      hostname: PAYPAL_BASE, port: 443, path: '/v1/oauth2/token', method: 'POST',
       headers: {
-        'Authorization': 'Bearer ' + STRIPE_SECRET_KEY,
+        'Authorization': 'Basic ' + Buffer.from(`${PAYPAL_CLIENT_ID}:${PAYPAL_SECRET}`).toString('base64'),
         'Content-Type': 'application/x-www-form-urlencoded',
         'Content-Length': Buffer.byteLength(postData)
       }
@@ -30,10 +56,12 @@ function stripeRequest(method, path, data) {
     const req = https.request(options, res => {
       let body = '';
       res.on('data', c => body += c);
-      res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(body) }));
+      res.on('end', () => {
+        try { resolve(JSON.parse(body).access_token); } catch { reject(body); }
+      });
     });
     req.on('error', reject);
-    if (postData) req.write(postData);
+    req.write(postData);
     req.end();
   });
 }
@@ -52,62 +80,60 @@ const server = http.createServer(async (req, res) => {
   res.setHeader('Content-Type', 'application/json');
 
   try {
-    // ── Luo Payment Intent (talletus) ──
+    // ── Luo PayPal Order (talletus) ──
     if (req.method === 'POST' && req.url === '/luo-talletus') {
-      const { maara, asiakasId } = payload; // maara senteissä
-      if (!maara || maara < 100) {
+      const { maara } = payload;
+      if (!maara || maara < 1) {
         res.writeHead(400); res.end(JSON.stringify({ error: 'Minimi talletus on 1€' })); return;
       }
-      const result = await stripeRequest('POST', 'payment_intents', {
-        amount: maara,
-        currency: 'eur',
-        metadata: { asiakasId: asiakasId || '' },
-        automatic_payment_methods: { enabled: 'true' }
-      });
+      const token = await getAccessToken();
+      const result = await paypalReq('POST', '/v2/checkout/orders', {
+        intent: 'CAPTURE',
+        purchase_units: [{
+          amount: { currency_code: 'EUR', value: maara.toFixed(2) },
+          description: 'KorkoPankki talletus'
+        }],
+        application_context: {
+          brand_name: 'KorkoPankki',
+          landing_page: 'NO_PREFERENCE',
+          user_action: 'PAY_NOW'
+        }
+      }, token);
       res.writeHead(result.status);
       res.end(JSON.stringify(result.body));
       return;
     }
 
-    // ── Luo siirto (payout asiakkaalle) ──
+    // ── Vahvista PayPal Order ──
+    if (req.method === 'POST' && req.url === '/vahvista-talletus') {
+      const { orderId } = payload;
+      if (!orderId) { res.writeHead(400); res.end(JSON.stringify({ error: 'orderId puuttuu' })); return; }
+      const token = await getAccessToken();
+      const result = await paypalReq('POST', `/v2/checkout/orders/${orderId}/capture`, {}, token);
+      res.writeHead(result.status);
+      res.end(JSON.stringify(result.body));
+      return;
+    }
+
+    // ── Nosto / siirto PayPal-tilille ──
     if (req.method === 'POST' && req.url === '/siirto') {
-      const { maara, iban, nimi } = payload;
-      if (!maara || !iban) {
-        res.writeHead(400); res.end(JSON.stringify({ error: 'Puuttuvat tiedot' })); return;
-      }
-      // Luo ensin bank account token
-      const tokenResult = await stripeRequest('POST', 'tokens', {
-        'bank_account[country]': 'FI',
-        'bank_account[currency]': 'eur',
-        'bank_account[account_holder_name]': nimi || 'Asiakas',
-        'bank_account[account_holder_type]': 'individual',
-        'bank_account[account_number]': iban.replace(/\s/g, '')
-      });
-      if (tokenResult.body.error) {
-        res.writeHead(400); res.end(JSON.stringify(tokenResult.body)); return;
-      }
-      const payoutResult = await stripeRequest('POST', 'payouts', {
-        amount: maara,
-        currency: 'eur',
-        method: 'standard',
-        destination: tokenResult.body.id
-      });
-      res.writeHead(payoutResult.status);
-      res.end(JSON.stringify(payoutResult.body));
-      return;
-    }
-
-    // ── Hae Stripe-saldo ──
-    if (req.method === 'GET' && req.url === '/saldo') {
-      const result = await stripeRequest('GET', 'balance', null);
-      res.writeHead(result.status);
-      res.end(JSON.stringify(result.body));
-      return;
-    }
-
-    // ── Hae tapahtumat ──
-    if (req.method === 'GET' && req.url === '/tapahtumat') {
-      const result = await stripeRequest('GET', 'charges?limit=20', null);
+      const { maara, email, nimi } = payload;
+      if (!maara || !email) { res.writeHead(400); res.end(JSON.stringify({ error: 'Puuttuvat tiedot' })); return; }
+      const token = await getAccessToken();
+      const result = await paypalReq('POST', '/v1/payments/payouts', {
+        sender_batch_header: {
+          sender_batch_id: 'kp_' + Date.now(),
+          email_subject: 'KorkoPankki – tilisiirto',
+          email_message: 'Siirto KorkoPankki-tililtäsi on käsitelty.'
+        },
+        items: [{
+          recipient_type: 'EMAIL',
+          amount: { value: maara.toFixed(2), currency: 'EUR' },
+          receiver: email,
+          note: 'KorkoPankki nosto',
+          sender_item_id: 'kp_item_' + Date.now()
+        }]
+      }, token);
       res.writeHead(result.status);
       res.end(JSON.stringify(result.body));
       return;
@@ -121,6 +147,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`✅ KorkoPankki server käynnissä → http://localhost:${PORT}`);
-  console.log(`   Paina Ctrl+C lopettaaksesi.`);
+  console.log(`✅ KorkoPankki PayPal-server käynnissä → http://localhost:${PORT}`);
 });
