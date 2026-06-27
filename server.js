@@ -93,10 +93,16 @@ const server = http.createServer(async (req, res) => {
           amount: { currency_code: 'EUR', value: maara.toFixed(2) },
           description: 'KorkoPankki talletus'
         }],
-        application_context: {
-          brand_name: 'KorkoPankki',
-          landing_page: 'NO_PREFERENCE',
-          user_action: 'PAY_NOW'
+        payment_source: {
+          paypal: {
+            experience_context: {
+              brand_name: 'KorkoPankki',
+              landing_page: 'NO_PREFERENCE',
+              user_action: 'PAY_NOW',
+              return_url: 'https://korkopankki.netlify.app/pankki.html',
+              cancel_url: 'https://korkopankki.netlify.app/pankki.html'
+            }
+          }
         }
       }, token);
       res.writeHead(result.status);
