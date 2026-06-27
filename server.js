@@ -3,8 +3,7 @@ const https = require('https');
 
 const PAYPAL_CLIENT_ID = 'ARel2Q2AmEYryHCdknItnu-4f-0ZEf3C-pPvrDNj23Om52axBe739tNKzXpTaCgwjsTO6KFBIiu1WWuU';
 const PAYPAL_SECRET    = 'ECkJPe41BSlqTY1I6dWkv9QaJX82tEdQrxV-9YVPgm2J7iDyMPGDm1PM0NCLUOUD_SFTEYj_Ghp9kR4D';
-const PAYPAL_BASE      = 'api-m.paypal.com'; // live — sandbox olisi api-m.sandbox.paypal.com
-
+const PAYPAL_BASE      = 'api-m.paypal.com';
 const PORT = 3001;
 
 function cors(res) {
@@ -13,120 +12,106 @@ function cors(res) {
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
 }
 
-function paypalReq(method, path, data, token) {
+function httpsPost(hostname, path, headers, body) {
   return new Promise((resolve, reject) => {
-    const postData = data ? JSON.stringify(data) : '';
-    const headers = {
-      'Content-Type': data ? 'application/json' : 'application/x-www-form-urlencoded',
-      'Content-Length': Buffer.byteLength(postData || ''),
+    const data = typeof body === 'string' ? body : JSON.stringify(body);
+    const opts = {
+      hostname, port: 443, path, method: 'POST',
+      headers: { ...headers, 'Content-Length': Buffer.byteLength(data) }
     };
-    if (token) {
-      headers['Authorization'] = 'Bearer ' + token;
-    } else {
-      headers['Authorization'] = 'Basic ' + Buffer.from(`${PAYPAL_CLIENT_ID}:${PAYPAL_SECRET}`).toString('base64');
-    }
-    const options = { hostname: PAYPAL_BASE, port: 443, path, method, headers };
-    const req = https.request(options, res => {
-      let body = '';
-      res.on('data', c => body += c);
+    const req = https.request(opts, res => {
+      let buf = '';
+      res.on('data', c => buf += c);
       res.on('end', () => {
-        try { resolve({ status: res.statusCode, body: JSON.parse(body) }); }
-        catch { resolve({ status: res.statusCode, body }); }
+        try { resolve({ status: res.statusCode, body: JSON.parse(buf) }); }
+        catch { resolve({ status: res.statusCode, body: buf }); }
       });
     });
     req.on('error', reject);
-    if (postData) req.write(postData);
+    req.write(data);
     req.end();
   });
 }
 
-async function getAccessToken() {
-  const result = await paypalReq('POST', '/v1/oauth2/token', null, null);
-  // data on form-encoded erikoistapaus
-  return new Promise((resolve, reject) => {
-    const postData = 'grant_type=client_credentials';
-    const options = {
-      hostname: PAYPAL_BASE, port: 443, path: '/v1/oauth2/token', method: 'POST',
-      headers: {
-        'Authorization': 'Basic ' + Buffer.from(`${PAYPAL_CLIENT_ID}:${PAYPAL_SECRET}`).toString('base64'),
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'Content-Length': Buffer.byteLength(postData)
-      }
-    };
-    const req = https.request(options, res => {
-      let body = '';
-      res.on('data', c => body += c);
-      res.on('end', () => {
-        try { resolve(JSON.parse(body).access_token); } catch { reject(body); }
-      });
-    });
-    req.on('error', reject);
-    req.write(postData);
-    req.end();
-  });
+async function getToken() {
+  const creds = Buffer.from(`${PAYPAL_CLIENT_ID}:${PAYPAL_SECRET}`).toString('base64');
+  const r = await httpsPost(PAYPAL_BASE, '/v1/oauth2/token',
+    { 'Authorization': `Basic ${creds}`, 'Content-Type': 'application/x-www-form-urlencoded' },
+    'grant_type=client_credentials'
+  );
+  console.log('Token response:', r.status, JSON.stringify(r.body));
+  if (!r.body.access_token) throw new Error('Token haku epäonnistui: ' + JSON.stringify(r.body));
+  return r.body.access_token;
+}
+
+async function paypalPost(path, body, token) {
+  return httpsPost(PAYPAL_BASE, path,
+    { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body
+  );
 }
 
 const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') { cors(res); res.writeHead(204); res.end(); return; }
 
-  let body = '';
-  req.on('data', c => body += c);
+  let raw = '';
+  req.on('data', c => raw += c);
   await new Promise(r => req.on('end', r));
 
   let payload = {};
-  try { payload = body ? JSON.parse(body) : {}; } catch {}
+  try { payload = raw ? JSON.parse(raw) : {}; } catch {}
 
   cors(res);
   res.setHeader('Content-Type', 'application/json');
 
   try {
-    // ── Luo PayPal Order (talletus) ──
+
+    // ── Luo PayPal Order ──
     if (req.method === 'POST' && req.url === '/luo-talletus') {
       const { maara } = payload;
-      if (!maara || maara < 1) {
-        res.writeHead(400); res.end(JSON.stringify({ error: 'Minimi talletus on 1€' })); return;
-      }
-      const token = await getAccessToken();
-      const result = await paypalReq('POST', '/v2/checkout/orders', {
+      if (!maara || maara < 1) { res.writeHead(400); res.end(JSON.stringify({ error: 'Minimi 1€' })); return; }
+
+      const token = await getToken();
+      const r = await paypalPost('/v2/checkout/orders', {
         intent: 'CAPTURE',
         purchase_units: [{
-          amount: { currency_code: 'EUR', value: maara.toFixed(2) },
-          description: 'KorkoPankki talletus'
+          amount: { currency_code: 'EUR', value: Number(maara).toFixed(2) }
         }],
-        payment_source: {
-          paypal: {
-            experience_context: {
-              brand_name: 'KorkoPankki',
-              landing_page: 'NO_PREFERENCE',
-              user_action: 'PAY_NOW',
-              return_url: 'https://korkopankki.netlify.app/pankki.html',
-              cancel_url: 'https://korkopankki.netlify.app/pankki.html'
-            }
-          }
+        application_context: {
+          brand_name: 'KorkoPankki',
+          landing_page: 'NO_PREFERENCE',
+          user_action: 'PAY_NOW',
+          return_url: 'https://korkopankki.netlify.app/pankki.html',
+          cancel_url: 'https://korkopankki.netlify.app/pankki.html'
         }
       }, token);
-      res.writeHead(result.status);
-      res.end(JSON.stringify(result.body));
+
+      console.log('Order result:', r.status, JSON.stringify(r.body));
+      res.writeHead(r.status);
+      res.end(JSON.stringify(r.body));
       return;
     }
 
-    // ── Vahvista PayPal Order ──
+    // ── Vahvista Order ──
     if (req.method === 'POST' && req.url === '/vahvista-talletus') {
       const { orderId } = payload;
       if (!orderId) { res.writeHead(400); res.end(JSON.stringify({ error: 'orderId puuttuu' })); return; }
-      const token = await getAccessToken();
-      const result = await paypalReq('POST', `/v2/checkout/orders/${orderId}/capture`, {}, token);
-      res.writeHead(result.status);
-      res.end(JSON.stringify(result.body));
+
+      const token = await getToken();
+      const r = await paypalPost(`/v2/checkout/orders/${orderId}/capture`, {}, token);
+      console.log('Capture result:', r.status, JSON.stringify(r.body));
+      res.writeHead(r.status);
+      res.end(JSON.stringify(r.body));
       return;
     }
 
-    // ── Nosto / siirto PayPal-tilille ──
+    // ── Nosto PayPal-sähköpostiin ──
     if (req.method === 'POST' && req.url === '/siirto') {
-      const { maara, email, nimi } = payload;
+      const { maara, email } = payload;
       if (!maara || !email) { res.writeHead(400); res.end(JSON.stringify({ error: 'Puuttuvat tiedot' })); return; }
-      const token = await getAccessToken();
-      const result = await paypalReq('POST', '/v1/payments/payouts', {
+
+      const token = await getToken();
+      const r = await paypalPost('/v1/payments/payouts', {
         sender_batch_header: {
           sender_batch_id: 'kp_' + Date.now(),
           email_subject: 'KorkoPankki – tilisiirto',
@@ -134,24 +119,25 @@ const server = http.createServer(async (req, res) => {
         },
         items: [{
           recipient_type: 'EMAIL',
-          amount: { value: maara.toFixed(2), currency: 'EUR' },
+          amount: { value: Number(maara).toFixed(2), currency: 'EUR' },
           receiver: email,
           note: 'KorkoPankki nosto',
-          sender_item_id: 'kp_item_' + Date.now()
+          sender_item_id: 'item_' + Date.now()
         }]
       }, token);
-      res.writeHead(result.status);
-      res.end(JSON.stringify(result.body));
+
+      console.log('Payout result:', r.status, JSON.stringify(r.body));
+      res.writeHead(r.status);
+      res.end(JSON.stringify(r.body));
       return;
     }
 
     res.writeHead(404); res.end(JSON.stringify({ error: 'Ei löydy' }));
 
   } catch (e) {
+    console.error('Virhe:', e.message);
     res.writeHead(502); res.end(JSON.stringify({ error: e.message }));
   }
 });
 
-server.listen(PORT, () => {
-  console.log(`✅ KorkoPankki PayPal-server käynnissä → http://localhost:${PORT}`);
-});
+server.listen(PORT, () => console.log(`✅ KorkoPankki server → http://localhost:${PORT}`));
